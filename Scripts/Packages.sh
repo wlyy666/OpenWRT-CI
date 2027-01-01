@@ -144,6 +144,108 @@ UPDATE_VERSION() {
 #UPDATE_VERSION "软件包名" "测试版，true，可选，默认为否"
 #UPDATE_VERSION "sing-box"
 
+#直接追踪 SagerNet/sing-box 最新版本（按语义版本号取最高，含 beta/rc/正式版）
+UPDATE_SING_BOX() {
+	local PKG_FILE="./package/viking/sing-box/Makefile"
+	local PATCH_DIR="./package/viking/sing-box/patches"
+	if [ ! -f "$PKG_FILE" ]; then
+		PKG_FILE=$(find ./package/ -maxdepth 4 -type f -wholename "*/sing-box/Makefile" | head -n 1)
+		PATCH_DIR="$(dirname "$PKG_FILE")/patches"
+	fi
+	if [ -z "$PKG_FILE" ] || [ ! -f "$PKG_FILE" ]; then
+		echo "sing-box Makefile not found, skipping upstream update!"
+		return 0
+	fi
+	if ! grep -q '^PKG_UPSTREAM_VERSION:=' "$PKG_FILE"; then
+		echo "$PKG_FILE does not use PKG_UPSTREAM_VERSION, skipping!"
+		return 0
+	fi
+
+	echo -e "\nsing-box upstream update has started!"
+	local OLD_VER=$(grep -m 1 '^PKG_UPSTREAM_VERSION:=' "$PKG_FILE" | cut -d '=' -f 2 | tr -d ' \r')
+	local NEW_VER=$(curl -sfL "https://api.github.com/repos/SagerNet/sing-box/releases?per_page=20" | python3 -c '
+import json, re, sys
+order = {"alpha": 0, "beta": 1, "rc": 2}
+best = None
+for r in json.load(sys.stdin):
+    if r.get("draft"):
+        continue
+    tag = r.get("tag_name", "").lstrip("v")
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:-(alpha|beta|rc)\.(\d+))?$", tag)
+    if not m:
+        continue
+    maj, mino, pat, pre, pre_n = m.groups()
+    key = (int(maj), int(mino), int(pat), 1 if pre is None else 0, order.get(pre, 9), int(pre_n or 0))
+    if best is None or key > best[0]:
+        best = (key, tag)
+print(best[1] if best else "")
+')
+	if [ -z "$NEW_VER" ]; then
+		echo "Failed to query latest SagerNet/sing-box release, keeping $OLD_VER!"
+		return 0
+	fi
+	echo "old version: $OLD_VER"
+	echo "new version: $NEW_VER"
+
+	if [ "$OLD_VER" = "$NEW_VER" ]; then
+		echo "$PKG_FILE is already the latest upstream version!"
+		return 0
+	fi
+
+	local IS_NEWER=$(python3 -c '
+import re, sys
+order = {"alpha": 0, "beta": 1, "rc": 2}
+def key(v):
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:-(alpha|beta|rc)\.(\d+))?$", v)
+    if not m:
+        return None
+    maj, mino, pat, pre, pre_n = m.groups()
+    return (int(maj), int(mino), int(pat), 1 if pre is None else 0, order.get(pre, 9), int(pre_n or 0))
+o, n = key(sys.argv[1]), key(sys.argv[2])
+print("yes" if (o and n and n > o) else "no")
+' "$OLD_VER" "$NEW_VER")
+
+	if [ "$IS_NEWER" != "yes" ]; then
+		echo "Keeping $OLD_VER (upstream $NEW_VER is not newer)."
+		return 0
+	fi
+
+	local TMP_DIR=$(mktemp -d)
+	local TAR_FILE="$TMP_DIR/sing-box-${NEW_VER}.tar.gz"
+	local TAR_URL="https://codeload.github.com/SagerNet/sing-box/tar.gz/v${NEW_VER}"
+	if ! curl -sfL "$TAR_URL" -o "$TAR_FILE"; then
+		echo "Failed to download $TAR_URL, keeping $OLD_VER!"
+		rm -rf "$TMP_DIR"
+		return 0
+	fi
+
+	local NEW_HASH=$(sha256sum "$TAR_FILE" | awk '{print $1}')
+	if [ -z "$NEW_HASH" ]; then
+		echo "Failed to compute sha256 for $TAR_FILE, keeping $OLD_VER!"
+		rm -rf "$TMP_DIR"
+		return 0
+	fi
+
+	# 仅移除 HomeProxy 专用补丁（AX18/X86 使用 momo，不需要且易随上游版本失效）
+	rm -f "$PATCH_DIR"/110-homeproxy-*.patch "$PATCH_DIR"/120-add-homeproxy-*.patch
+
+	# 检查 100-fix-dns-tcp-close.patch 是否仍可干净应用，若上游已合并或冲突则自动跳过
+	if [ -f "$PATCH_DIR/100-fix-dns-tcp-close.patch" ]; then
+		if tar -xzf "$TAR_FILE" -C "$TMP_DIR" && \
+		   ! patch --dry-run -p1 -d "$TMP_DIR/sing-box-${NEW_VER}" < "$PATCH_DIR/100-fix-dns-tcp-close.patch" >/dev/null 2>&1; then
+			echo "Removing 100-fix-dns-tcp-close.patch (no longer applies cleanly to $NEW_VER)"
+			rm -f "$PATCH_DIR/100-fix-dns-tcp-close.patch"
+		fi
+	fi
+
+	rm -rf "$TMP_DIR"
+	sed -i "s/^PKG_UPSTREAM_VERSION:=.*/PKG_UPSTREAM_VERSION:=$NEW_VER/" "$PKG_FILE"
+	sed -i "s/^PKG_RELEASE:=.*/PKG_RELEASE:=1/" "$PKG_FILE"
+	sed -i "s/^PKG_HASH:=.*/PKG_HASH:=$NEW_HASH/" "$PKG_FILE"
+	echo "$PKG_FILE updated to $NEW_VER (sha256: $NEW_HASH)!"
+}
+UPDATE_SING_BOX
+
 #引入私有扩展脚本
 if [ -f "$GITHUB_WORKSPACE/Scripts/PRIVATE.sh" ]; then
 	source "$GITHUB_WORKSPACE/Scripts/PRIVATE.sh"
